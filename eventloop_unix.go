@@ -50,7 +50,8 @@ type eventloop struct {
 	eventHandler EventHandler      // user eventHandler
 	// gfdSeq feeds the gfd of UDP connections, which this loop creates once
 	// per datagram; a per-loop counter keeps the global one off that path.
-	gfdSeq uint32
+	gfdSeq     uint32
+	udpScratch udpScratch
 }
 
 func (el *eventloop) Register(ctx context.Context, addr net.Addr) (<-chan RegisteredResult, error) {
@@ -653,7 +654,7 @@ func (el *eventloop) ticker(ctx context.Context) {
 	}
 }
 
-func (el *eventloop) readUDP(fd int, _ netpoll.IOEvent, _ netpoll.IOFlags) error {
+func (el *eventloop) readUDPLegacy(fd int) error {
 	n, sa, err := unix.Recvfrom(fd, el.buffer, 0)
 	if err != nil {
 		if err == unix.EAGAIN {
@@ -667,6 +668,9 @@ func (el *eventloop) readUDP(fd int, _ netpoll.IOEvent, _ netpoll.IOFlags) error
 		c = newUDPConn(fd, el, ln.addr, sa, false)
 	} else {
 		c = el.connections.getConn(fd)
+	}
+	if c == nil {
+		return nil
 	}
 	c.buffer = el.buffer[:n]
 	action := el.eventHandler.OnTraffic(c)

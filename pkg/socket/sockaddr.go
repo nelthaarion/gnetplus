@@ -148,6 +148,11 @@ func ip6ZoneToInt(zone string) int {
 	return n
 }
 
+// IP6ZoneToString converts an IPv6 numeric zone ID to its interface name or decimal string.
+func IP6ZoneToString(zone uint32) string {
+	return ip6ZoneToString(zone)
+}
+
 // ip6ZoneToString converts an IP6 Zone unix int to a net string,
 // Returns "" if zone is 0.
 func ip6ZoneToString(zone uint32) string {

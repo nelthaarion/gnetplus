@@ -1,6 +1,6 @@
 //go:build (darwin || dragonfly || freebsd || linux || netbsd || openbsd) && gc_opt
 
-package gnetplus-plus
+package gnetplus
 
 import (
 	"testing"

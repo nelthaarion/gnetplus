@@ -290,6 +290,14 @@ type Conn interface {
 	SetWriteDeadline(time.Time) error
 }
 
+// BorrowedDatagramHandler optionally handles incoming listener datagrams on
+// Linux without allocating a Conn per packet. The Conn and its read buffer are
+// valid only until the callback returns. Do not retain the Conn or call methods
+// that queue work on it. Other platforms continue to call OnTraffic.
+type BorrowedDatagramHandler interface {
+	OnBorrowedDatagram(Conn) Action
+}
+
 type (
 	// EventHandler represents the engine events' callbacks for the Run call.
 	EventHandler interface {

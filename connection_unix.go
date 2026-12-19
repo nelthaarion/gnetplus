@@ -19,6 +19,7 @@ package gnetplus
 import (
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -37,28 +38,29 @@ import (
 )
 
 type conn struct {
-	fd             int                    // file descriptor
-	gfd            gfd.GFD                // gnet file descriptor
-	ctx            any                    // user-defined context
-	safeCtx        atomic.Pointer[any]    // safe user-defined context
-	remote         unix.Sockaddr          // remote socket address
-	proto          string                 // protocol name: "tcp", "udp", or "unix".
-	localAddr      net.Addr               // local addr
-	remoteAddr     net.Addr               // remote addr
-	loop           *eventloop             // connected event-loop
-	outboundBuffer elastic.Buffer         // buffer for data that is eligible to be sent to the remote
-	pollAttachment netpoll.PollAttachment // connection attachment for poller
-	inboundBuffer  elastic.RingBuffer     // buffer for leftover data from the remote
-	buffer         []byte                 // buffer for the latest bytes
-	cache          []byte                 // temporary cache for the inbound data (owned by bsPool, freed by Discard/release)
-	peekCaches     [][]byte               // allocated Peek results, valid until Discard/release
-	isDatagram     bool                   // UDP protocol
-	opened         bool                   // connection opened event fired
-	isEOF          bool                   // whether the connection has reached EOF
-	cork           corkState              // write-coalescing state of the OnTraffic callback that is running
-	corkDirty      bool                   // writes were buffered by coalescing, flush when the callback returns
-	corkBatch      bool                   // the previous callback wrote more than once: hold back all writes of the next one
-	corkN          uint32                 // writes made since the coalescing window of the current callback opened
+	fd               int                    // file descriptor
+	gfd              gfd.GFD                // gnet file descriptor
+	ctx              any                    // user-defined context
+	safeCtx          atomic.Pointer[any]    // safe user-defined context
+	remote           unix.Sockaddr          // remote socket address
+	proto            string                 // protocol name: "tcp", "udp", or "unix".
+	localAddr        net.Addr               // local addr
+	remoteAddr       net.Addr               // remote addr
+	loop             *eventloop             // connected event-loop
+	outboundBuffer   elastic.Buffer         // buffer for data that is eligible to be sent to the remote
+	pollAttachment   netpoll.PollAttachment // connection attachment for poller
+	inboundBuffer    elastic.RingBuffer     // buffer for leftover data from the remote
+	buffer           []byte                 // buffer for the latest bytes
+	cache            []byte                 // temporary cache for the inbound data (owned by bsPool, freed by Discard/release)
+	peekCaches       [][]byte               // allocated Peek results, valid until Discard/release
+	isDatagram       bool                   // UDP protocol
+	borrowedDatagram bool                   // reusable listener datagram with a lazy remote address
+	opened           bool                   // connection opened event fired
+	isEOF            bool                   // whether the connection has reached EOF
+	cork             corkState              // write-coalescing state of the OnTraffic callback that is running
+	corkDirty        bool                   // writes were buffered by coalescing, flush when the callback returns
+	corkBatch        bool                   // the previous callback wrote more than once: hold back all writes of the next one
+	corkN            uint32                 // writes made since the coalescing window of the current callback opened
 }
 
 // corkState is the write-coalescing state of the OnTraffic (or Wake) callback that is
@@ -666,10 +668,54 @@ func (c *conn) OutboundBuffered() int {
 	return c.outboundBuffer.Buffered()
 }
 
-func (c *conn) Context() any         { return c.ctx }
-func (c *conn) SetContext(ctx any)   { c.ctx = ctx }
-func (c *conn) LocalAddr() net.Addr  { return c.localAddr }
-func (c *conn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *conn) Context() any        { return c.ctx }
+func (c *conn) SetContext(ctx any)  { c.ctx = ctx }
+func (c *conn) LocalAddr() net.Addr { return c.localAddr }
+func (c *conn) RemoteAddr() net.Addr {
+	if c.borrowedDatagram && c.remoteAddr == nil {
+		// Copy IP bytes into an owned net.UDPAddr so callers retaining RemoteAddr()
+		// past OnTraffic are never aliased to the event loop's reusable udpScratch.
+		switch sa := c.remote.(type) {
+		case *unix.SockaddrInet4:
+			var ip [4]byte
+			ip = sa.Addr
+			c.remoteAddr = &net.UDPAddr{IP: ip[:], Port: sa.Port}
+		case *unix.SockaddrInet6:
+			var ip [16]byte
+			ip = sa.Addr
+			c.remoteAddr = &net.UDPAddr{IP: ip[:], Port: sa.Port, Zone: socket.IP6ZoneToString(sa.ZoneId)}
+		}
+	}
+	return c.remoteAddr
+}
+
+// RemoteAddrPort returns the peer address as a value netip.AddrPort without
+// allocating a net.Addr on the heap (especially for stateless UDP datagrams).
+func (c *conn) RemoteAddrPort() netip.AddrPort {
+	if c.remote != nil {
+		switch sa := c.remote.(type) {
+		case *unix.SockaddrInet4:
+			return netip.AddrPortFrom(netip.AddrFrom4(sa.Addr), uint16(sa.Port))
+		case *unix.SockaddrInet6:
+			addr := netip.AddrFrom16(sa.Addr)
+			if sa.ZoneId != 0 {
+				addr = addr.WithZone(socket.IP6ZoneToString(sa.ZoneId))
+			}
+			return netip.AddrPortFrom(addr, uint16(sa.Port))
+		}
+	}
+	switch a := c.remoteAddr.(type) {
+	case *net.UDPAddr:
+		if a != nil {
+			return a.AddrPort()
+		}
+	case *net.TCPAddr:
+		if a != nil {
+			return a.AddrPort()
+		}
+	}
+	return netip.AddrPort{}
+}
 
 // Implementation of Socket interface
 
